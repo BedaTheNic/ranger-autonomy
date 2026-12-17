@@ -7,8 +7,19 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 from .storage import Writer, atomic_json, create_session, max_bytes, times
+
+
+def _publish_latest(link, session):
+    # Separate containers sharing the log volume can have the same PID.
+    temporary = link.with_name(f'.latest-{uuid.uuid4().hex}.tmp')
+    temporary.symlink_to(session)
+    try:
+        os.replace(temporary, link)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -23,9 +34,7 @@ def main():
     atomic_json(session/'manifest.json', manifest)
     root = Path(root).expanduser().resolve()
     link = root/f'latest-{action}-d{env.get("ROS_DOMAIN_ID", "0")}'
-    temporary = root/(link.name+f'.{os.getpid()}.tmp')
-    temporary.symlink_to(session)
-    os.replace(temporary, link)
+    _publish_latest(link, session)
     print(f'Ranger logs: {session}', flush=True)
     child = None
     shutdown_at = None

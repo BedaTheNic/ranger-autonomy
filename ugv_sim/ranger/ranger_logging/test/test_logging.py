@@ -8,9 +8,11 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from ranger_logging.reader import records
+from ranger_logging.runner import _publish_latest
 from ranger_logging.storage import Parts, Writer, create_session
 
 
@@ -56,6 +58,34 @@ class LoggingTests(unittest.TestCase):
         a, b = create_session(self.root, 'sim'), create_session(self.root, 'sim')
         self.assertNotEqual(a, b)
         self.assertRegex(a.parent.name, r'^\d{4}-\d{2}-\d{2}$')
+
+    def test_simultaneous_latest_updates_with_same_pid(self):
+        sessions = [create_session(self.root, 'command') for _ in range(2)]
+        link = self.root/'latest-command-d211'
+        overlap = threading.Barrier(2, timeout=5)
+        replace = os.replace
+
+        def simultaneous_replace(source, dest):
+            overlap.wait()  # Both links must exist before either rename.
+            replace(source, dest)
+
+        with patch.object(os, 'replace', simultaneous_replace), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(_publish_latest, link, session) for session in sessions]
+            for job in jobs:
+                job.result()
+        self.assertIn(link.resolve(strict=True), sessions)
+        self.assertTrue(all(session.is_dir() for session in sessions))
+        self.assertFalse(list(self.root.glob('*.tmp')))
+
+    def test_failed_latest_rename_keeps_previous_link(self):
+        link = self.root/'latest-command-d211'
+        previous = create_session(self.root, 'command')
+        link.symlink_to(previous)
+        with patch.object(os, 'replace', side_effect=OSError('rename failed')):
+            with self.assertRaisesRegex(OSError, 'rename failed'):
+                _publish_latest(link, create_session(self.root, 'command'))
+        self.assertEqual(link.resolve(strict=True), previous)
+        self.assertFalse(list(self.root.glob('*.tmp')))
 
     def test_short_writes_are_completed(self):
         parts = Parts(self.root, 'test', 4096)
