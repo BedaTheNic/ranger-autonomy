@@ -28,6 +28,9 @@ topics:
   - /ranger/actuator_state
   - /actuator_state
   - /system_state
+  - /motion_state
+  - /battery_state
+  - /autonomy/scan
   - /autonomy/drive_status
   # Mode, action and diagnostic events.
   - /navigation_plan_decision

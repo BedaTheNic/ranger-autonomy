@@ -247,13 +247,18 @@ struct RouteRank
 
 // Minimize controller changes, then avoid sustained rearward travel. Within
 // the resulting time budget, prefer fewer maneuvers.
-inline size_t selectSchedule(const std::vector<RouteRank> & routes,double slack)
+inline size_t selectSchedule(const std::vector<RouteRank> & routes,double slack,
+  double clearance_tie_m=.025)
 {
   // Prefer tracking room where the environment offers it. These are relative
   // rankings; even a zero-clearance candidate is eligible in a tight passage.
   double best_gap=0.;
   for(const auto & r:routes) {best_gap=std::max(best_gap,r.gap);}
-  const double target=std::min(.16,best_gap)-.025;
+  // A 15 mm gain at 10 cm clearance is rarely worth repeated mode
+  // changes. Tighten the tie only when the usual 25 mm tie could admit
+  // a path with less than one grid cell of tracking room (50 mm).
+  const double target=std::max(std::min(.16,best_gap)-.025,
+    std::min(.05,best_gap-std::min(.025,clearance_tie_m)));
   unsigned switches=std::numeric_limits<unsigned>::max();
   for(const auto & r:routes) {if(r.gap>=target) {switches=std::min(switches,r.switches);}}
   double least_rear=INFINITY;

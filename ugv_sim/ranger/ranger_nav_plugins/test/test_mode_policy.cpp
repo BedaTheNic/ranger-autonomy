@@ -125,3 +125,30 @@ TEST(ModePolicy, ReplacementOfForwardStraightKeepsEitherActiveController)
   const std::vector<Pose2> sideways{{0.,0.,0.},{0.,2.,0.}};
   EXPECT_FALSE(decide(sideways,{},0.,true).modes.front());
 }
+
+TEST(ModePolicy, PivotSteeringIsPaidOnlyOnEntryAndExit)
+{
+  MotionLimits l;
+  const auto pivot=rollingHeadings(0.,0.,1.,l);
+  const double align=std::atan2(l.wheelbase,l.track)/l.steering_rate;
+  EXPECT_NEAR(steeringTime({},pivot,l.steering_rate),align,1e-8);
+  EXPECT_NEAR(steeringTime(pivot,rollingHeadings(0.,0.,-1.,l),l.steering_rate),0.,1e-8);
+  const auto simple=estimate({{0,0,0},{0,0,M_PI_2},{0,1,M_PI_2}},{false,false},l,0.);
+  const auto sampled=estimate({{0,0,0},{0,0,.4},{0,0,M_PI_2},{0,1,M_PI_2}},{false,false,false},l,0.);
+  const auto straight=estimate({{0,0,0},{1,0,0}},{true},l,0.);
+  EXPECT_NEAR(simple.seconds,sampled.seconds,1e-8);
+  EXPECT_NEAR(simple.seconds-straight.seconds,2*align+M_PI_2/l.angular,1e-8);
+  EXPECT_FALSE(std::isfinite(estimate({{0,0,0},{1,0,0}},{},l,0.).seconds));
+}
+
+TEST(ModePolicy, ShortShallowArcAvoidsTransientHandoffButPreservesCusps)
+{
+  std::vector<Pose2> arc{{0,0,0},{.4,.03,.15}};
+  EXPECT_TRUE(shortForwardArc(arc,{}));
+  EXPECT_TRUE(decide(arc,{},0.).modes.front());
+  arc.push_back({.4,.03,1.});
+  EXPECT_EQ(decide(arc,{},0.).mixed.switches,0u);
+  EXPECT_FALSE(shortForwardArc({{0,0,0},{.25,0,0},{0,0,0}},{}));
+  EXPECT_FALSE(shortForwardArc({{0,0,0},{.7,0,0}},{}));
+  EXPECT_FALSE(shortForwardArc({{0,0,0},{.49,.07,.28}},{}));
+}

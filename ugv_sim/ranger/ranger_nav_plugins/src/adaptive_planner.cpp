@@ -43,6 +43,10 @@ public:
     parameter("segment_time_slack",time_slack_,true);
     parameter("corridor_width",preferences_.corridor_width);
     parameter("centering_weight",preferences_.centering_weight,true);
+    parameter("clearance_tie_m",clearance_tie_m_,true);
+    const auto refine_key = name + ".refine_lattice_legs";
+    if (!node->has_parameter(refine_key)) {node->declare_parameter(refine_key, false);}
+    refine_legs_ = node->get_parameter(refine_key).as_bool();
     parameter("front_facing_weight",preferences_.front_weight,true);
     parameter("planning_padding",planning_padding_,true);
     parameter("unobserved_obstacle_depth",unobserved_depth_,true);
@@ -126,8 +130,8 @@ public:
       double exposure=edgeExposure(p,*grid,footprint,&gap);
       if(risk) {
         double estimated_gap=0.;
-        exposure=.5*(exposure+edgeExposure(p,ranking_grid,footprint,&estimated_gap));
-        gap=.5*(gap+estimated_gap);
+        exposure=std::max(exposure,edgeExposure(p,ranking_grid,footprint,&estimated_gap));
+        gap=std::min(gap,estimated_gap);
       }
       const double penalty=(length-cost.length+preferences_.front_weight*cost.heading_loss+
         preferences_.centering_weight*cost.center_loss+preferences_.obstacle_weight*
@@ -144,6 +148,10 @@ public:
       if(original.poses.empty()) {return;}
       const auto raw=points(original);
       consider(raw,original.header,source);
+      if (source == "lattice" && refine_legs_) {
+        const auto refined = refineLatticeLegs(raw, *grid, footprint);
+        if (!refined.empty()) {consider(refined, original.header, "lattice_leg_clearance");}
+      }
       // Keep the pose/gear sequence on a car path with overlapping branches.
       if(source=="hybrid" && gears(raw,limits_).size()>1) {return;}
       if(source=="lattice" && directHolonomic(raw.front(),raw.back(),*grid,footprint).empty()) {
@@ -233,6 +241,12 @@ public:
           const auto centerline=clearanceRoute(begin,finish,*grid,footprint,body,risk.get());
           if(centerline.empty()) {continue;}
           polyline(centerline,body,"clearance_route");
+          if (risk) {
+            // Search a second, smoother alternative around the hidden side.
+            // A shadow may reject this alternative, never the measured path.
+            const auto bypass=centeredCurve(centerline,body,ranking_grid,footprint,false);
+            if(!bypass.empty()) {consider(bypass,header,"occlusion_clearance_curve");}
+          }
           // A long bend can admit substantially more room with the chassis
           // aligned along the corridor. Also try keeping one heading through it.
           if(refine_bend) {
@@ -278,7 +292,7 @@ public:
       }
     }
     if(candidates.empty()) {throw std::runtime_error("No feasible candidate route: "+failure);}
-    const size_t selected=selectSchedule(ranks,time_slack_);
+    const size_t selected=selectSchedule(ranks,time_slack_,clearance_tie_m_);
     const auto & best=candidates.at(selected);
     const auto values=points(best.path);
     std::ostringstream json;
@@ -326,6 +340,8 @@ private:
   std::unique_ptr<nav2_core::GlobalPlanner> holo_;
   rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr publisher_;
   TravelPreferences preferences_;
+  double clearance_tie_m_{.025};
+  bool refine_legs_{false};
   MotionLimits limits_;std::mutex mutex_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> map_;
   double planning_padding_{0.0},time_slack_{.10},unobserved_depth_{.20};

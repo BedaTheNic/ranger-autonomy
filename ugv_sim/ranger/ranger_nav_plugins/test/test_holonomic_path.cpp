@@ -112,6 +112,41 @@ TEST(HolonomicVelocity, DoesNotInventInstantDirectionOrRotationChanges)
   EXPECT_FALSE(alignedTranslation(0,1,.2,{.1,.2,-.05,.05,-.06,.05,.2}));
   EXPECT_FALSE(alignedTranslation(1,1,.2,{-.05,.05,-.05,.05,.1,.2,.2}));
   EXPECT_FALSE(alignedTranslation(1,1,.2,{-.05,.05,-.05,.05,-.06,.05,0}));
+  EXPECT_FALSE(alignedTranslation(NAN,1,.2,{-.05,.05,-.05,.05,-.06,.05,.2}));
+  EXPECT_FALSE(alignedTranslation(1,0,INFINITY,{-.05,.05,-.05,.05,-.06,.05,.2}));
+  // A new speed limit may leave no intersection with the deceleration window.
+  EXPECT_FALSE(alignedTranslation(1,0,.2,{.14,.08,-.05,.05,-.06,.05,.08}));
+}
+
+TEST(HolonomicVelocity, SmoothsSmallCrabCorrectionsAcrossAngleWrap)
+{
+  EXPECT_NEAR(rollingBearing(.20,.10,0.,0.,.045),.045,1e-8);
+  EXPECT_NEAR(rollingBearing(-.02,.10,0.,0.,.045),-.02,1e-8);
+  EXPECT_NEAR(rollingBearing(-M_PI+.2,-.10,0.,0.,.045),-M_PI+.045,1e-8);
+  EXPECT_NEAR(rollingBearing(M_PI_2,0.,0.,0.,.045),M_PI_2,1e-8);
+  EXPECT_NEAR(rollingBearing(M_PI_2,.1,0.,0.,.045),M_PI_2,1e-8);
+  EXPECT_NEAR(rollingBearing(.20,.1,0.,.2,.045),.20,1e-8);
+}
+
+TEST(HolonomicVelocity, UsesAvailableSpaceOnBothSidesWithoutMovingTheGoal)
+{
+  nav2_costmap_2d::Costmap2D map(300,300,.01,-1.,-1.,0);
+  auto probe=[&](double length) {
+    return balanceTarget({length,0.,.7},{},0.,map,footprint());
+  };
+  EXPECT_DOUBLE_EQ(probe(.3).y,0.);
+  unsigned int x,y;
+  ASSERT_TRUE(map.worldToMap(.3,.36,x,y));
+  map.setCost(x,y,254);
+  const auto q=probe(.3);
+  EXPECT_DOUBLE_EQ(q.x,.3);
+  EXPECT_LT(q.y,0.);
+  EXPECT_GE(q.y,-.04);
+  EXPECT_DOUBLE_EQ(q.a,.7);
+  EXPECT_DOUBLE_EQ(probe(.09).y,0.);
+  ASSERT_TRUE(map.worldToMap(.3,-.36,x,y));
+  map.setCost(x,y,255);
+  EXPECT_NEAR(probe(.3).y,0.,1e-9);
 }
 
 #include "../src/route_quality.hpp"
@@ -277,6 +312,12 @@ TEST(TravelSegments, ClearancePreferenceAllowsTightOnlyPassageAndStopsRewardingO
   EXPECT_EQ(selectSchedule({{0,1,7.,0.,.01},{0,3,10.,0.,.12}},.1),1u);
   EXPECT_EQ(selectSchedule({{0,1,7.,0.,.00}},.1),0u);
   EXPECT_EQ(selectSchedule({{0,1,7.,0.,.15},{1,3,10.,0.,.20}},.1),0u);
+  const std::vector<RouteRank> tight{{0,1,7.,0.,.005},{1,2,8.,0.,.025}};
+  EXPECT_EQ(selectSchedule(tight,.1),0u);
+  EXPECT_EQ(selectSchedule(tight,.1,.010),1u);
+  EXPECT_EQ(selectSchedule({{0,1,7.,0.,0.}},.1,.010),0u);
+  EXPECT_EQ(selectSchedule({{0,1,7.,0.,.08},{1,2,8.,0.,.085}},.1,.010),0u);
+  EXPECT_EQ(selectSchedule({{0,1,27.,0.,.0975},{6,7,24.9,0.,.1126}},.1,.010),0u);
 }
 
 TEST(TravelSegments, UnseenSurfaceChangesOnlyDetourRanking)
@@ -328,6 +369,31 @@ TEST(TravelSegments, SubcellRefinementGivesTheFootprintRoomBesideAnEdge)
   EXPECT_GT(after,before+.03);
   for(unsigned y=0;y<grid.getSizeInCellsY();++y) {grid.setCost(mx,y,254);}
   EXPECT_TRUE(centeredCurve(reference,0.,grid,footprint(),true).empty());
+}
+
+TEST(TravelSegments, LatticeRefinementKeepsPivotsAndChecksTheWholeFootprint)
+{
+  Grid grid(120,100,.05,-3.,-2.5,0);
+  const std::vector<Pose2> route{
+    {-1.5,0.,.3},{-1.5,0.,0.},{0.,0.,0.},{1.5,0.,0.},{1.5,0.,-.4}};
+  EXPECT_TRUE(refineLatticeLegs(route,grid,footprint()).empty());
+  unsigned mx,my;grid.worldToMap(0.,-.38,mx,my);
+  for(unsigned x=mx-4;x<=mx+4;++x) {grid.setCost(x,my,254);}
+  const auto refined=refineLatticeLegs(route,grid,footprint());
+  ASSERT_GE(refined.size(),4u);
+  EXPECT_TRUE(pathFree(refined,grid,footprint()));
+  for(size_t i=0;i<2;++i) {
+    EXPECT_EQ(refined[i].a,route[i].a);
+    EXPECT_EQ(refined[refined.size()-1-i].a,route[route.size()-1-i].a);
+    EXPECT_DOUBLE_EQ(distance(refined[i],route.front()),0.);
+    EXPECT_DOUBLE_EQ(distance(refined[refined.size()-1-i],route.back()),0.);
+  }
+  double before=0.,after=0.;
+  edgeExposure(route,grid,footprint(),&before);
+  edgeExposure(refined,grid,footprint(),&after);
+  EXPECT_GT(after,before+.03);
+  for(unsigned y=0;y<grid.getSizeInCellsY();++y) {grid.setCost(mx,y,254);}
+  EXPECT_TRUE(refineLatticeLegs(route,grid,footprint()).empty());
 }
 
 TEST(TravelSegments, WideBendAllowsOneIntermediateTurnUnderOneController)

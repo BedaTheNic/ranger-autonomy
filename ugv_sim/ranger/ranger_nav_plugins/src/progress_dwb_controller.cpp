@@ -3,6 +3,7 @@
 #include "dwb_core/dwb_local_planner.hpp"
 #include "dwb_core/exceptions.hpp"
 #include "dwb_core/illegal_trajectory_tracker.hpp"
+#include "drive_continuity.hpp"
 #include "footprint_escape.hpp"
 #include "heading_maneuver.hpp"
 #include "holonomic_velocity.hpp"
@@ -51,7 +52,7 @@ public:
     if(sameStampedPath(reference_,path)) {return;}
     reference_=path;cursor_=0;furthest_=0;assist_.reset();heading_.reset();
     const auto pivot=nextPivot(points(path),0);
-    terminal_pivot_=bool(pivot);active_end_=pivot?*pivot:path.poses.size()-1;
+    active_end_=pivot?*pivot:path.poses.size()-1;
     loadSegment();
     cumulative_.assign(path.poses.size(),0);
     for(size_t i=1;i<path.poses.size();++i) {
@@ -63,8 +64,9 @@ public:
     nav2_core::GoalChecker * checker) override
   {
     geometry_msgs::msg::TwistStamped command;command.header=pose.header;
+    rolling_=false;
     auto path=points(transformPath(reference_,pose.header.frame_id,*tf_));
-    if(path.empty()) {return dwb_core::DWBLocalPlanner::computeVelocityCommands(pose,speed,checker);}
+    if(path.empty()) {throw TrackingException("No transformed holonomic reference");}
     const auto robot=planar(pose.pose);
     auto pivot=nextPivot(path,cursor_);
     while(pivot && distance(robot,path[*pivot])<.04 && std::abs(wrap(robot.a-path[*pivot].a))<.08) {
@@ -72,7 +74,7 @@ public:
     }
     const size_t end=pivot?*pivot:path.size()-1;
     if(end!=active_end_) {active_end_=end;loadSegment();heading_.reset();assist_.reset();}
-    terminal_pivot_=bool(pivot);path.resize(end+1);
+    path.resize(end+1);
     // Use the same checked translation-then-rotation approach at the actual
     // goal. Keep both XY and yaw inside the global goal checker's tolerances.
     if(distance(robot,path.back())<.18) {
@@ -85,15 +87,28 @@ public:
       const double approach_tolerance=heading_.active()?.04:.025;
       if(distance(robot,path.back())>approach_tolerance) {
         heading_.reset();
-        command.twist=pursuit(robot,path.back(),false,1,.8,
-          std::min(.08*speed_scale_,std::hypot(speed.linear.x,speed.linear.y)+.03));
-        if(!collisionFree(robot,command.twist,*map,costmap_ros_->getRobotFootprint())) {
-          throwBlocked("Terminal approach is blocked", path.back());
+        const auto cap=std::min(.08*speed_scale_,std::hypot(speed.linear.x,speed.linear.y)+.03);
+        command.twist=pursuit(robot,path.back(),false,1,.8,cap);
+        const auto footprint=costmap_ros_->getRobotFootprint();
+        if(!collisionFree(robot,command.twist,*map,footprint)) {
+          geometry_msgs::msg::Pose tolerance;
+          geometry_msgs::msg::Twist velocity_tolerance;
+          std::optional<geometry_msgs::msg::Twist> approach;
+          if(!pivot && checker && costmap_ros_->isCurrent() &&
+            checker->getTolerances(tolerance,velocity_tolerance) &&
+            std::abs(wrap(robot.a-path.back().a))<yaw(tolerance)) {
+            approach=terminalTranslation(robot,path.back(),
+              std::min(tolerance.position.x,tolerance.position.y),cap,*map,footprint);
+          }
+          if(!approach) {throwBlocked("Terminal approach is blocked",path.back());}
+          command.twist=*approach;
+          RCLCPP_INFO_THROTTLE(logger_,*clock_,1000,"Checked slow approach within goal tolerance");
         }
       } else {
         const Projection endpoint{path.size()-1,0,distance(robot,path.back()),path.back()};
         auto turn=heading_.compute(robot,speed,path,endpoint,*map,
           costmap_ros_->getRobotFootprint(),clock_->now().seconds(),speed_scale_,false,true);
+        logTurn();
         if(turn) {command.twist=*turn;}
         else if(std::abs(wrap(path.back().a-robot.a))>.08) {
           throwBlocked("Terminal rotation is blocked", path.back(), true);
@@ -106,17 +121,30 @@ public:
     if(cursor_+1<path.size()) {progress+=projection.fraction*distance(path[cursor_],path[cursor_+1]);}
     furthest_=std::max(furthest_,progress);
     const double corner=cornerDistance(path,projection);
-    auto target=lookahead(path,projection,std::min(.35,corner));
-    const double tx=target.x-robot.x,ty=target.y-robot.y;
-    target_x_=std::cos(robot.a)*tx+std::sin(robot.a)*ty;
-    target_y_=-std::sin(robot.a)*tx+std::cos(robot.a)*ty;
+    // Shorten the pursuit chord through a bend. A 35 cm chord can
+    // otherwise cut across the inner edge of the checked reference.
+    auto target=bendTarget(path,projection,corner);
     auto * map=costmap_ros_->getCostmap();
     const double now=clock_->now().seconds();
     {
       std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
-      auto turn=heading_.compute(robot,speed,path,projection,*map,costmap_ros_->getRobotFootprint(),now,speed_scale_,false);
+      const auto footprint=costmap_ros_->getRobotFootprint();
+      if(!std::isfinite(corner) && distance(target,path.back())>.10) {
+        target=balanceTarget(target,projection.pose,robot.a,*map,footprint);
+      }
+      const double tx=target.x-robot.x,ty=target.y-robot.y;
+      target_x_=std::cos(robot.a)*tx+std::sin(robot.a)*ty;
+      target_y_=-std::sin(robot.a)*tx+std::cos(robot.a)*ty;
+      rolling_=!std::isfinite(corner) && projection.error<.09 &&
+        distance(robot,path.back())>.20 && costmap_ros_->isCurrent();
+      if(footprint_escape_enabled_ && costmap_ros_->isCurrent() &&
+        heading_.persistentBlock(robot,now,*map,footprint)) {
+        throw FootprintBlocked("Stalled after blocked optional turn",
+          {robot.x,robot.y,heading_.target()},true);
+      }
+      auto turn=heading_.compute(robot,speed,path,projection,*map,footprint,now,speed_scale_,false);
+      logTurn();
       if(turn) {command.twist=*turn;remember(command.twist);assist_.reset();
-        RCLCPP_INFO_THROTTLE(logger_,*clock_,2000,"Holonomic orientation maneuver: swept rotation to %.3f rad",heading_.target());
         return command;}
       // A lateral right-angle turn must reach its vertex before changing
       // direction; a long carrot would cut into the obstacle at the corner.
@@ -143,6 +171,7 @@ public:
       std::min({.12,maximum*speed_scale_,std::hypot(speed.linear.x,speed.linear.y)+.05}));
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
     auto turn=heading_.compute(robot,speed,path,projection,*map,costmap_ros_->getRobotFootprint(),now,speed_scale_,true);
+    logTurn();
     if(turn) {command.twist=*turn;remember(command.twist);assist_.reset();return command;}
     if(collisionFree(robot,candidate,*map,costmap_ros_->getRobotFootprint())) {
       command.twist=candidate;
@@ -174,10 +203,6 @@ protected:
     const geometry_msgs::msg::Pose2D & pose,const nav_2d_msgs::msg::Twist2D velocity,
     std::shared_ptr<dwb_msgs::msg::LocalPlanEvaluation> & results) override
   {
-    dwb_msgs::msg::TrajectoryScore best;best.total=-1;
-    std::exception_ptr failure;
-    try {best=dwb_core::DWBLocalPlanner::coreScoringAlgorithm(pose,velocity,results);}
-    catch(const dwb_core::NoLegalTrajectoriesException &) {failure=std::current_exception();}
     auto node=node_.lock();
     auto value=[&](const std::string & key) {return node->get_parameter(dwb_plugin_name_+"."+key).as_double();};
     const double dt=value("sim_period");
@@ -188,6 +213,42 @@ protected:
       std::min(value("max_vel_y")*speed_scale_,velocity.y+value("acc_lim_y")*dt),
       velocity.theta+value("decel_lim_theta")*dt,velocity.theta+value("acc_lim_theta")*dt,
       value("max_speed_xy")*speed_scale_};
+    // A uniform vx/vy lattice quantizes the wheel angle, especially around
+    // zero speed. Try exact directional samples first, reducing speed if
+    // the full DWB prediction cannot clear the bend. All critics run.
+    if(rolling_) {
+      const double desired=std::atan2(target_y_,target_x_);
+      const double bearing=rollingBearing(desired,velocity.x,velocity.y,velocity.theta,.45*dt);
+      const double cap=std::min(.18,.75*std::hypot(target_x_,target_y_));
+      double tried=INFINITY;
+      for(double limit:{cap,.135,.095,.065,.045}) {
+        if(limit>cap) {continue;}
+        auto candidate=alignedTranslation(std::cos(bearing),std::sin(bearing),limit,window);
+        if(!candidate) {continue;}
+        nav_2d_msgs::msg::Twist2D v;
+        v.x=cleanAxis(candidate->linear.x);v.y=cleanAxis(candidate->linear.y);
+        const double magnitude=std::hypot(v.x,v.y);
+        if(magnitude>=tried-1e-5) {continue;}
+        tried=magnitude;
+        auto trajectory=traj_generator_->generateTrajectory(pose,velocity,v);
+        try {
+          auto score=scoreTrajectory(trajectory);
+          if(!std::isfinite(score.total) || score.total<0) {continue;}
+          auto * grid=costmap_ros_->getCostmap();
+          if(!collisionFree({pose.x,pose.y,pose.theta},*candidate,*grid,
+              costmap_ros_->getRobotFootprint())) {continue;}
+          if(results) {
+            results->twists.push_back(score);
+            results->best_index=results->worst_index=results->twists.size()-1;
+          }
+          return score;
+        } catch(const dwb_core::IllegalTrajectoryException &) {}
+      }
+    }
+    dwb_msgs::msg::TrajectoryScore best;best.total=-1;
+    std::exception_ptr failure;
+    try {best=dwb_core::DWBLocalPlanner::coreScoringAlgorithm(pose,velocity,results);}
+    catch(const dwb_core::NoLegalTrajectoriesException &) {failure=std::current_exception();}
     auto aligned=alignedTranslation(target_x_,target_y_,.7*std::hypot(target_x_,target_y_),window);
     if(aligned) {
       nav_2d_msgs::msg::Twist2D v;v.x=aligned->linear.x;v.y=aligned->linear.y;
@@ -204,9 +265,27 @@ protected:
       } catch(const dwb_core::IllegalTrajectoryException &) {}
     }
     if(best.total<0 && failure) {std::rethrow_exception(failure);}
+    // Canonicalize arithmetic residue before DWB debrief and the downstream
+    // stopping-distance check. Never mix adjoining commands or invent motion.
+    auto & v = best.traj.velocity;
+    v.x = cleanAxis(v.x);
+    v.y = cleanAxis(v.y);
+    v.theta = cleanAxis(v.theta);
     return best;
   }
 private:
+  void logTurn()
+  {
+    using Outcome=HeadingManeuver::Outcome;
+    const auto state=heading_.outcome();
+    if(state==last_turn_) {return;}
+    last_turn_=state;
+    if(state==Outcome::idle) {return;}
+    const char * reason=state==Outcome::braking?"braking":state==Outcome::rotating?"rotating":
+      state==Outcome::completed?"completed":state==Outcome::blocked?"blocked":"timed out";
+    RCLCPP_INFO(logger_,"Holonomic turn %s, target %.3f rad",reason,heading_.target());
+  }
+  HeadingManeuver::Outcome last_turn_{HeadingManeuver::Outcome::idle};
   [[noreturn]] void throwBlocked(const char * message, const Pose2 & target, bool rotate = false)
   {
     if (footprint_escape_enabled_) {throw FootprintBlocked(message, target, rotate);}
@@ -235,7 +314,7 @@ private:
   ProgressAssist assist_;
   double speed_scale_{1.0};
   double target_x_{0},target_y_{0};
-  bool terminal_pivot_{false};
+  bool rolling_{false};
   bool footprint_escape_enabled_{false};
 };
 }

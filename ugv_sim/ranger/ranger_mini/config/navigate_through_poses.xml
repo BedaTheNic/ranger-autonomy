@@ -26,7 +26,7 @@
               </Fallback>
             </Sequence>
           </RateController>
-          <FollowCheckedPath path="{path}">
+          <FollowCheckedPath path="{path}" publish_hold_stop="true">
             <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="goal_checker"/>
           </FollowCheckedPath>
         </PipelineSequence>

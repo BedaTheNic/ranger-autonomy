@@ -121,7 +121,9 @@ inline std::vector<Pose2> clearanceRoute(const Pose2 & begin, const Pose2 & fini
   auto clearance=[&](int index) {
     const double gap=std::min(comfortable,double(cells[index])*cell-.5*cell);
     if(!predicted) {return gap;}
-    return .5*(gap+std::min(gap,double(predicted[index])*cell-.5*cell));
+    // Do not average a blind corner away. Only the measured grid controls
+    // feasibility, so a narrow detour remains available when necessary.
+    return std::min(gap,double(predicted[index])*cell-.5*cell);
   };
   const double diagonal=std::sqrt(2.)*cell;
   auto heuristic=[&](int index) {
@@ -244,6 +246,45 @@ inline std::vector<Pose2> centeredCurve(const std::vector<Pose2> & line, double 
   for(const auto & p:samples) {appendPose(result,p);}
   appendPose(result,line.back());
   if(!pathFree(result,grid,footprint)) {return {};}
+  return result;
+}
+
+// A lattice path can be the only way through a bend when neither endpoint
+// admits a turn. Redistribute clearance independently along each constant-yaw
+// leg. Keep both sides of every planned pivot fixed. Retain the original
+// geometry whenever refinement cuts a corner or reduces the minimum gap.
+inline std::vector<Pose2> refineLatticeLegs(const std::vector<Pose2> & route,
+  Grid & grid, const Footprint & footprint)
+{
+  if (route.size() < 3 || route.size() > 400 || pathLength(route) > 12.) {return {};}
+  std::vector<Pose2> result{route.front()};
+  bool changed = false;
+  for (size_t i = 0; i + 1 < route.size();) {
+    size_t j = i;
+    while (j + 1 < route.size() && distance(route[j], route[j+1]) > 1e-5 &&
+      std::abs(wrap(route[j+1].a - route[i].a)) < 1e-5) {++j;}
+    if (i == j) {result.push_back(route[++i]); continue;}
+    std::vector<Pose2> leg(route.begin()+i, route.begin()+j+1);
+    if (pathLength(leg) >= .35) {
+      double before = 0., after = 0.;
+      const auto risk = edgeExposure(leg, grid, footprint, &before);
+      if (before < .10) {
+        auto candidate = centeredCurve(leg, leg.front().a, grid, footprint, false);
+        if (!candidate.empty()) {
+          candidate.front() = leg.front();
+          candidate.back() = leg.back();
+          const auto cost = edgeExposure(candidate, grid, footprint, &after);
+          if (after >= before && cost < risk && pathFree(candidate, grid, footprint)) {
+            leg = std::move(candidate);
+            changed = true;
+          }
+        }
+      }
+    }
+    result.insert(result.end(), leg.begin()+1, leg.end());
+    i = j;
+  }
+  if (!changed || !pathFree(result,grid,footprint)) {return {};}
   return result;
 }
 

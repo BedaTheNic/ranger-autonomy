@@ -134,6 +134,19 @@ inline Pose2 lookahead(const std::vector<Pose2> & path,const Projection & start,
   }
   return path.back();
 }
+// Keep the pursuit point continuous as a bend enters and leaves the preview.
+// The lateral displacement of the short chord is a local curvature proxy.
+inline Pose2 bendTarget(const std::vector<Pose2> & path,const Projection & start,double corner)
+{
+  const auto far=lookahead(path,start,std::min(.35,corner),true);
+  const double chord=distance(start.pose,far);
+  if(chord<=.16 || std::isfinite(corner)) {return far;}
+  const auto mid=lookahead(path,start,.16,true);
+  const double sag=std::abs((far.x-start.pose.x)*(mid.y-start.pose.y)-
+    (far.y-start.pose.y)*(mid.x-start.pose.x))/chord;
+  return lookahead(path,start,std::clamp(.35-7.*sag,.16,.35),true);
+}
+
 inline geometry_msgs::msg::Twist pursuit(const Pose2 & robot,const Pose2 & target,
   bool ackermann,int direction,double radius,double speed)
 {

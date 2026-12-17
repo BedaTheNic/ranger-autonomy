@@ -36,10 +36,16 @@ public:
 // nonconvex footprint the projected sweep is conservative.
 inline bool escapeTranslationFree(
   const Pose2 & start, const Pose2 & finish, nav2_costmap_2d::Costmap2D & map,
-  const nav2_costmap_2d::Footprint & footprint, double padding = 0.0)
+  const nav2_costmap_2d::Footprint & footprint, double padding = 0.0,
+  BlockingCell * blocked = nullptr)
 {
+  if (blocked) {*blocked = BlockingCell{};}
   if (std::abs(wrap(finish.a - start.a)) > 1e-6) {return false;}
-  if (!pathFree({start, finish}, map, footprint)) {return false;}
+  Pose2 invalid;
+  if (!pathFree({start, finish}, map, footprint, &invalid)) {
+    if (blocked) {poseFree(invalid, map, footprint, blocked);}
+    return false;
+  }
   nav2_costmap_2d::Footprint polygon;
   nav2_costmap_2d::transformFootprint(start.x, start.y, start.a, footprint, polygon);
   const double dx = finish.x - start.x, dy = finish.y - start.y;
@@ -83,10 +89,40 @@ inline bool escapeTranslationFree(
           const double radius = half_cell * (std::abs(axis.x) + std::abs(axis.y));
           return center + radius < axis.lower || center - radius > axis.upper;
         };
-      if (std::none_of(axes.begin(), axes.end(), separates)) {return false;}
+      if (std::none_of(axes.begin(), axes.end(), separates)) {
+        if (blocked) {*blocked = {wx, wy, map.getCost(x, y), "cell_square"};}
+        return false;
+      }
     }
   }
   return true;
+}
+
+// Only for a blocked final approach with yaw already satisfied. Find a short
+// straight translation into the existing goal disc. The entire displacement
+// and the 1.2 s velocity preview must both clear the local grid.
+inline std::optional<geometry_msgs::msg::Twist> terminalTranslation(
+  const Pose2 & robot,const Pose2 & goal,double tolerance,double speed_limit,
+  nav2_costmap_2d::Costmap2D & map,const nav2_costmap_2d::Footprint & footprint)
+{
+  const double d=distance(robot,goal);
+  if(!(tolerance>.005 && tolerance<=.06 && d>tolerance && d<=.12 &&
+    speed_limit>0 && std::abs(wrap(goal.a-robot.a))<.06)) {return std::nullopt;}
+  const double radius=tolerance-.005;
+  const double heading=std::atan2(goal.y-robot.y,goal.x-robot.x);
+  for(double angle:{0.,M_PI/12,-M_PI/12,M_PI/6,-M_PI/6,M_PI/4,-M_PI/4}) {
+    const double lateral=d*std::sin(angle);
+    if(std::abs(lateral)>=radius) {continue;}
+    const double length=d*std::cos(angle)-std::sqrt(radius*radius-lateral*lateral);
+    const double a=heading+angle;
+    const Pose2 finish{robot.x+length*std::cos(a),robot.y+length*std::sin(a),robot.a};
+    if(!escapeTranslationFree(robot,finish,map,footprint)) {continue;}
+    const double speed=std::min({speed_limit,.025,length/1.2});
+    geometry_msgs::msg::Twist v;
+    v.linear.x=speed*std::cos(a-robot.a);v.linear.y=speed*std::sin(a-robot.a);
+    if(collisionFree(robot,v,map,footprint)) {return v;}
+  }
+  return std::nullopt;
 }
 
 inline bool escapeRotationFree(

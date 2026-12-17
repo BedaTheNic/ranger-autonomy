@@ -14,11 +14,13 @@ planner_server:
       planning_padding: 0.0
       goal_connection_distance: 0.25
       # Soft travel costs. Width is measured wall to wall in metres.
-      obstacle_weight: 1.5
+      obstacle_weight: 2.0
       unobserved_obstacle_depth: 0.20  # Soft detour cost behind newly observed surfaces (m).
       segment_time_slack: 0.10
       corridor_width: 1.6
-      centering_weight: 2.0
+      centering_weight: 3.0
+      clearance_tie_m: 0.010  # Score actual gaps before breaking ties on switches and ETA.
+      refine_lattice_legs: true
       front_facing_weight: 1.0
       Ackermann:
         plugin: ranger_nav_plugins::ValidatedHybrid
@@ -78,6 +80,7 @@ controller_server:
     controller_frequency: 10.0
     FollowPath:
       plugin: ranger_nav_plugins::AdaptiveController
+      guarded_acceleration: 0.3
       minimum_turning_radius: 0.8
       forward_speed: 0.2
       reverse_speed: 0.15
@@ -212,13 +215,15 @@ controller_server:
         RotateToGoal.scale: 32.0
         RotateToGoal.slowing_factor: 5.0
         RotateToGoal.lookahead_time: -1.0
-        Twirling.scale: 5.0
+        Twirling.scale: 12.0
         publish_evaluation: false
         sim_period: 0.1
         PathTracking.class: ranger_nav_plugins::PathTrackingCritic
         PathTracking.scale: 12.0
         SteeringContinuity.class: ranger_nav_plugins::SteeringContinuityCritic
-        SteeringContinuity.scale: 0.35
+        SteeringContinuity.scale: 0.75
+        SteeringContinuity.drive_change_cost: 0.9
+        SteeringContinuity.speed_change_cost: 80.0
         SteeringContinuity.wheelbase: 0.46
         SteeringContinuity.track: 0.412
 local_costmap:

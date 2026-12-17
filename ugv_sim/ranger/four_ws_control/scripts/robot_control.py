@@ -34,6 +34,7 @@ class Commander(Node):
         self.command_received = -math.inf
         self.state_received = -math.inf
         self.previous_sim_time = None
+        self.wait_started = None
         self.pub_pos = self.create_publisher(
             Float64MultiArray, 'forward_position_controller/commands', 10)
         self.pub_vel = self.create_publisher(
@@ -77,6 +78,7 @@ class Commander(Node):
             self.command_received = -math.inf
         dt = min(max(dt, 0.0), 0.1)
         wheels = [0.0] * 4
+        error = None
         fresh = (now - self.command_received <= self.command_timeout and
                  now - self.state_received <= self.joint_state_timeout)
         if fresh and self.positions is not None and any(abs(v) > 1e-6 for v in self.command):
@@ -86,9 +88,16 @@ class Commander(Node):
             step = self.steering_rate * dt
             self.targets = [p + max(-step, min(step, a - p))
                             for p, a in zip(self.targets, angles)]
-            if any(abs(a - p) > self.steering_tolerance
-                   for a, p in zip(angles, self.positions)):
+            error = max(abs(a - p) for a, p in zip(angles, self.positions))
+            if error > self.steering_tolerance:
                 wheels = [0.0] * 4
+                if self.wait_started is None:
+                    self.wait_started = sim_time
+                    self.get_logger().info(f'Steering wait, max error {error:.4f} rad')
+        if self.wait_started is not None and (error is None or error <= self.steering_tolerance):
+            result = 'interrupted' if error is None else f'ready, max error {error:.4f} rad'
+            self.get_logger().info(f'Steering {result} after {max(0., sim_time-self.wait_started):.3f} sim s')
+            self.wait_started = None
         # Stop commands retain steering angles.
         self.pub_pos.publish(Float64MultiArray(data=self.targets))
         self.pub_vel.publish(Float64MultiArray(data=wheels))

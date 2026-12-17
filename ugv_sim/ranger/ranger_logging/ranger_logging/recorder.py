@@ -124,6 +124,7 @@ class Recorder(Node):
                 'planning' if 'plan_decision' in topic else 'control', 0),
                 self.events if topic == '/navigation_mode_decision' else self.latched)
         self.subscribe(NavPath, '/plan', self.on_plan, self.events)
+        self.subscribe(NavPath, '/footprint_escape_status', self.on_escape, self.events)
         self.subscribe(BehaviorTreeLog, '/behavior_tree_log', self.on_bt, self.events)
         for name in ['navigate_to_pose', 'navigate_through_poses', 'follow_path',
                      'compute_path_to_pose', 'compute_path_through_poses', 'wait']:
@@ -235,10 +236,23 @@ class Recorder(Node):
             point_step=msg.point_step, row_step=msg.row_step,
             data_bytes=len(msg.data), is_dense=msg.is_dense), self.lidar_topic)
 
+    def on_escape(self, msg):
+        topic = '/footprint_escape_status'
+        self.seen(topic)
+        stamp = msg.header.stamp
+        key = (bool(msg.poses), msg.header.frame_id, stamp.sec, stamp.nanosec)
+        if self.identities.get(topic) != key:
+            self.identities[topic] = key
+            self.record('control', 'escape_status', dict(active=key[0],
+                        path=message_to_ordereddict(msg.header)), topic)
+
     def on_bt(self, msg):
         self.seen('/behavior_tree_log')
         self.record('navigation', 'behavior_tree', message_to_ordereddict(msg), '/behavior_tree_log')
-        if any(e.current_status == 'FAILURE' for e in msg.event_log):
+        # Inverter and path conditions routinely return FAILURE on a healthy
+        # retained path. Preserve every event, reserve grid copies for actions.
+        actions = ('FollowPath', 'ComputePathToPose', 'ComputePathThroughPoses', 'Wait')
+        if any(e.current_status == 'FAILURE' and e.node_name in actions for e in msg.event_log):
             self.snapshot('behavior_tree_failure')
 
     def status_callback(self, topic):
@@ -246,9 +260,10 @@ class Recorder(Node):
             self.seen(topic)
             statuses = [(bytes(s.goal_info.goal_id.uuid).hex(), s.status) for s in msg.status_list]
             if self.identities.get(topic) != statuses:
+                previous = dict(self.identities.get(topic, ()))
                 self.identities[topic] = statuses
                 self.record('navigation', 'action_status', message_to_ordereddict(msg), topic)
-                if any(status in (5, 6) for _, status in statuses):
+                if any(s in (5, 6) and previous.get(k) != s for k, s in statuses):
                     self.snapshot('action_canceled_or_aborted')
         return receive
 

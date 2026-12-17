@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <array>
 #include "navigation_geometry.hpp"
 
 namespace ranger_nav_plugins
@@ -7,7 +8,7 @@ namespace ranger_nav_plugins
 struct MotionLimits
 {
   double radius{.8}, forward{.2}, reverse{.15}, lateral{.2}, angular{.25};
-  double steering_rate{1.0}, acceleration{.3}, deceleration{.4}, wheelbase{.46};
+  double steering_rate{1.0}, acceleration{.3}, deceleration{.4}, wheelbase{.46}, track{.412};
 };
 struct Edge
 {
@@ -77,45 +78,74 @@ inline bool finalHolonomicApproach(const std::vector<Pose2> & path,
 }
 inline double steeringChange(double a,double b)
 {return std::abs(.5*wrap(2*(a-b)));}
+// Signed wheel speed permits equivalent headings separated by pi. Wheels
+// steer simultaneously, so the slowest corner sets the alignment time.
+using WheelHeadings = std::array<double, 4>;
+inline WheelHeadings rollingHeadings(double vx, double vy, double wz, const MotionLimits & l)
+{
+  WheelHeadings result{};
+  size_t i=0;
+  for(double x:{l.wheelbase/2,-l.wheelbase/2}) {
+    for(double y:{l.track/2,-l.track/2}) {result[i++]=std::atan2(vy+wz*x,vx-wz*y);}
+  }
+  return result;
+}
+inline double steeringTime(const WheelHeadings & from,const WheelHeadings & to,double rate)
+{
+  double maximum=0.;
+  for(size_t i=0;i<from.size();++i) {maximum=std::max(maximum,steeringChange(to[i],from[i]));}
+  return maximum/rate;
+}
 struct Estimate {double seconds{INFINITY}, length{0}; unsigned switches{0}, reversals{0};};
 inline Estimate estimate(const std::vector<Pose2> & path,const std::vector<bool> & modes,
   const MotionLimits & l,double initial_yaw)
 {
-  Estimate out;out.seconds=0;
-  double body=initial_yaw,steering=0;bool previous=false,started=false;int direction=0;
+  Estimate out;
+  if (path.empty() || modes.size()!=path.size()-1) {return out;}
+  out.seconds=0;
+  double body=initial_yaw;
+  WheelHeadings wheels{};
+  bool previous=false,started=false;
+  int direction=0;
+  auto steer=[&](const WheelHeadings & next) {
+    out.seconds+=steeringTime(wheels,next,l.steering_rate);
+    wheels=next;
+  };
+  auto pivot=[&](double heading) {
+    const double turn=std::abs(wrap(heading-body));
+    if(turn<=1e-4) {return;}
+    steer(rollingHeadings(0.,0.,1.,l));
+    out.seconds+=turn/l.angular;
+    body=heading;
+  };
   for(size_t i=0;i+1<path.size();++i) {
-    auto e=edge(path,i,l);
+    const auto e=edge(path,i,l);
     const bool ack=modes[i];
     if(ack && !e.ackermann) {out.seconds=INFINITY;return out;}
     if(i && modes[i-1]!=ack) {++out.switches;}
-    if(e.length<1e-5) {
-      double turn=std::abs(wrap(path[i+1].a-body));
-      if(turn>1e-4) {out.seconds+=turn/l.angular;body=path[i+1].a;}
-      continue;
-    }
+    if(e.length<1e-5) {pivot(path[i+1].a);continue;}
     double speed=ack?(e.direction>0?l.forward:l.reverse):l.lateral;
-    double desired;
     if(ack) {
-      if(!started || !previous) {out.seconds+=std::abs(wrap(path[i].a-body))/l.angular;}
+      if(!started || !previous) {pivot(path[i].a);}
       if(direction!=0 && previous && direction!=e.direction) {
         out.seconds+=speed/l.deceleration+speed/l.acceleration;++out.reversals;
       }
       speed=std::min(speed,l.angular/std::max(std::abs(e.curvature),1e-6));
-      desired=std::atan(l.wheelbase/2*e.curvature);body=path[i+1].a;
+      steer(rollingHeadings(1.,0.,e.curvature,l));
+      body=path[i+1].a;
     } else {
-      // Holonomic execution now honours planned body headings with swept
-      // in-place alignment before a difficult translation.
+      // Only a committed in-place turn uses the pivot wheel pattern. Small
+      // yaw increments on a moving curve must not pay two stops per sample.
       out.seconds+=std::abs(wrap(path[i].a-body))/l.angular;
-      body=path[i].a;desired=wrap(e.heading-body);
+      body=path[i].a;
+      const double crab=wrap(e.heading-body);
+      steer({crab,crab,crab,crab});
     }
-    // Wheels can align while stationary or while driving within their rate.
-    // Translation and steering time are conservatively summed for crab changes.
     out.seconds+=e.length/speed;
-    out.seconds+=steeringChange(desired,steering)/l.steering_rate;
-    out.length+=e.length;steering=desired;direction=e.direction;
+    out.length+=e.length;direction=e.direction;
     previous=ack;started=true;
   }
-  if(!path.empty()) {out.seconds+=std::abs(wrap(path.back().a-body))/l.angular;}
+  pivot(path.back().a);
   if(out.length>0) {out.seconds+=.5*l.forward/l.acceleration+.5*l.forward/l.deceleration;}
   return out;
 }
@@ -161,6 +191,19 @@ inline bool strictAckermannReference(const std::vector<Pose2> & path,const Motio
 // A non-car edge requires holonomic mode. Between these required sections,
 // a straight can stay holonomic at either end without paying a handoff.
 // Preserve car curves and gear sequences that crab tracking cannot execute.
+// Do not enter a shallow car arc just before the controller would hand it
+// back. Preserve cusps, reverse arcs and paths with meaningful body rotation.
+inline bool shortForwardArc(const std::vector<Pose2> & run,const MotionLimits & limits)
+{
+  double length=0.,turn=0.;
+  for(size_t i=0;i+1<run.size();++i) {
+    const auto e=edge(run,i,limits);
+    if(!e.ackermann || e.direction<0) {return false;}
+    length+=e.length;
+    turn+=std::abs(wrap(run[i+1].a-run[i].a));
+  }
+  return length<.30+2.*limits.forward && turn<.24;
+}
 inline Decision decide(const std::vector<Pose2> & path,const MotionLimits & l,double initial_yaw,
   std::optional<bool> entering_car=std::nullopt)
 {
@@ -173,7 +216,7 @@ inline Decision decide(const std::vector<Pose2> & path,const MotionLimits & l,do
     size_t end=first+1;
     while(end<d.modes.size() && d.modes[end]) {++end;}
     const std::vector<Pose2> run(path.begin()+first,path.begin()+end+1);
-    if(strictAckermannReference(run,l)) {
+    if(strictAckermannReference(run,l) && (all_car || !shortForwardArc(run,l))) {
       requires_car=true;
     } else if(!all_car) {
       std::fill(d.modes.begin()+first,d.modes.begin()+end,false);

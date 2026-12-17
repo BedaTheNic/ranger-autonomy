@@ -8,6 +8,7 @@
 #include "behaviortree_cpp_v3/bt_factory.h"
 #endif
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "recovery_hold.hpp"
 
@@ -94,6 +95,7 @@ struct ObstructionCheck
 {
   std_msgs::msg::Header path{};
   bool holding{false},confirmed{false};
+  RecoveryHold::Clock::time_point checked{};
 };
 
 bool recoveryMayContinue(const BT::Blackboard::Ptr & bb, const std_msgs::msg::Header & path)
@@ -117,7 +119,7 @@ public:
   {
     const auto bb=config().blackboard;
     ObstructionCheck check;
-    bb->get("ranger_obstruction",check);
+    (void)bb->get("ranger_obstruction",check);
     if (getInput<bool>("valid").value()) {
       if (check.holding) {
         RCLCPP_INFO(rclcpp::get_logger("retained_path_policy"),"Obstruction cleared; resuming retained path");
@@ -133,7 +135,7 @@ public:
       return BT::NodeStatus::SUCCESS;
     }
     if (!check.holding || check.path!=header) {
-      bb->set("ranger_obstruction",ObstructionCheck{header,true,false});
+      bb->set("ranger_obstruction",ObstructionCheck{header,true,false,RecoveryHold::Clock::now()});
       RCLCPP_INFO(rclcpp::get_logger("retained_path_policy"),"Holding retained path %d.%09u on first obstruction",
         stamp.sec,stamp.nanosec);
       return BT::NodeStatus::SUCCESS;
@@ -141,7 +143,8 @@ public:
     if (!check.confirmed) {
       RCLCPP_INFO(rclcpp::get_logger("retained_path_policy"),"Replacing retained path %d.%09u after two blocked checks",
         stamp.sec,stamp.nanosec);
-      check.confirmed=true;bb->set("ranger_obstruction",check);
+      check.confirmed=true;check.checked=RecoveryHold::Clock::now();
+      bb->set("ranger_obstruction",check);
     }
     return BT::NodeStatus::FAILURE;
   }
@@ -154,6 +157,10 @@ public:
   : BT::DecoratorNode(name, config)
   {
     if (config.blackboard->get("node", node_)) {
+      bool enabled = false;
+      if (getInput("publish_hold_stop", enabled) && enabled) {
+        stop_pub_ = node_->create_publisher<geometry_msgs::msg::Twist>("cmd_vel_candidate", 1);
+      }
       callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
       rclcpp::SubscriptionOptions options;
       options.callback_group = callback_group_;
@@ -165,7 +172,9 @@ public:
       executor_->add_callback_group(callback_group_, node_->get_node_base_interface());
     }
   }
-  static BT::PortsList providedPorts() {return {BT::InputPort<nav_msgs::msg::Path>("path")};}
+  static BT::PortsList providedPorts() {
+    return {BT::InputPort<nav_msgs::msg::Path>("path"), BT::InputPort<bool>("publish_hold_stop")};
+  }
   BT::NodeStatus tick() override
   {
     const auto bb=config().blackboard;
@@ -175,10 +184,19 @@ public:
       bb->set("ranger_escape_ros_now", node_->now().seconds());
     }
     ObstructionCheck check;
-    bb->get("ranger_obstruction",check);
+    (void)bb->get("ranger_obstruction",check);
     if (check.holding) {
       if (getInput<nav_msgs::msg::Path>("path").value().header==check.path) {
         if (recoveryMayContinue(bb, check.path)) {return child_node_->executeTick();}
+        // The hardware gateway expires silent commands after 300 ms, while
+        // this tree waits a full second to confirm an obstruction. Explicitly
+        // request rest through the regular guard only during a live hold.
+        // No timer survives a halted tree, stale validation or failed plan.
+        if (stop_pub_ && hold_stop_.due(check.path, check.checked, check.confirmed,
+          RecoveryHold::Clock::now()))
+        {
+          stop_pub_->publish(geometry_msgs::msg::Twist{});
+        }
         resetChild();
         return BT::NodeStatus::RUNNING;
       }
@@ -192,6 +210,8 @@ private:
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr subscription_;
   RecoveryHold heartbeat_;
+  HoldStop hold_stop_;
+  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr stop_pub_;
 };
 
 class ClearNavigationPath : public BT::SyncActionNode

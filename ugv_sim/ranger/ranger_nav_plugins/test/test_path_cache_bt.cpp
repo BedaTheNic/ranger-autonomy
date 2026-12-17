@@ -16,6 +16,26 @@
 
 using Goals = std::vector<geometry_msgs::msg::PoseStamped>;
 using Status = BT::NodeStatus;
+TEST(HoldStop, OnlyFreshValidatedHoldsCanRequestRepeatedStops)
+{
+  using namespace std::chrono_literals;
+  ranger_nav_plugins::HoldStop stop;
+  const auto t = ranger_nav_plugins::HoldStop::Clock::now();
+  std_msgs::msg::Header path;
+  EXPECT_FALSE(stop.due(path, t, false, t));
+  path.frame_id = "map";
+  EXPECT_FALSE(stop.due(path, t, false, t));
+  path.stamp.sec = 1;
+  EXPECT_FALSE(stop.due(path, t, false, t - 1ms));
+  EXPECT_TRUE(stop.due(path, t, false, t));
+  EXPECT_FALSE(stop.due(path, t, false, t + 10ms));
+  for (int i = 1; i <= 12; ++i) {
+    EXPECT_TRUE(stop.due(path, t, false, t + i * 100ms));
+  }
+  EXPECT_FALSE(stop.due(path, t, false, t + 1300ms));
+  EXPECT_TRUE(stop.due(path, t + 1s, true, t + 3300ms));
+  EXPECT_FALSE(stop.due(path, t + 1s, true, t + 3600ms));
+}
 struct Scenario
 {
   int plans = 0;

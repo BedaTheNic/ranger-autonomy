@@ -37,4 +37,23 @@ struct RecoveryHold
       source_time > 0.0 && ros_now >= source_time - .02 && ros_now - source_time <= .4;
   }
 };
+
+// Bound each wait independently. Only the second blocked check can extend
+// the initial 1 Hz validation wait to cover asynchronous path computation.
+struct HoldStop
+{
+  using Clock = RecoveryHold::Clock;
+  Clock::time_point last{};
+  bool due(const std_msgs::msg::Header & path, Clock::time_point checked, bool confirmed,
+    Clock::time_point now)
+  {
+    if (path.frame_id.empty() || (path.stamp.sec == 0 && path.stamp.nanosec == 0) ||
+      checked == Clock::time_point{} || now < checked ||
+      now - checked > std::chrono::milliseconds(confirmed ? 2500 : 1250) ||
+      (last != Clock::time_point{} && now - last < std::chrono::milliseconds(80)))
+    {return false;}
+    last = now;
+    return true;
+  }
+};
 }  // namespace ranger_nav_plugins

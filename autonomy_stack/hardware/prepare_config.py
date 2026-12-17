@@ -45,8 +45,15 @@ def prepare(source, destination):
         data = convert(yaml.safe_load((source / filename).read_text()))
         if filename == 'navigation_common.yaml':
             for costmap in ('local_costmap', 'global_costmap'):
-                data[costmap][costmap]['ros__parameters']['footprint'] = HARDWARE_FOOTPRINT
+                params = data[costmap][costmap]['ros__parameters']
+                params['footprint'] = HARDWARE_FOOTPRINT
+                # Empty angular bins on the MID360 are unobserved. Keep all
+                # finite hits, and clear only along measured rays.
+                params['obstacle_layer']['scan']['inf_is_valid'] = False
             bt = data['bt_navigator']['ros__parameters']
+            # A 10 Hz controller may take a full cycle to acknowledge a
+            # cancellation. This is the action result wait, not the watchdog.
+            bt['default_cancel_timeout'] = 150
             # Jazzy automatically registers the standard Nav2 BT libraries.
             bt['plugin_lib_names'] = ['ranger_path_cache_bt']
             bt['navigators'] = ['navigate_to_pose', 'navigate_through_poses']

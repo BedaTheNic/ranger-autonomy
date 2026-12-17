@@ -3,6 +3,7 @@
 #include <exception>
 #include <sstream>
 #include "footprint_escape.hpp"
+#include "guarded_acceleration.hpp"
 #include "mode_policy.hpp"
 #include "heading_maneuver.hpp"
 #include "reversal_alignment.hpp"
@@ -33,6 +34,21 @@ public:
     parameter("holonomic_speed",limits_.lateral);parameter("angular_speed",limits_.angular);
     parameter("steering_rate",limits_.steering_rate);
     parameter("minimum_mode_time",minimum_mode_time_);
+    const auto ramp_key = name + ".guarded_acceleration";
+    if (!node->has_parameter(ramp_key)) {node->declare_parameter(ramp_key, 0.);}
+    const double ramp = node->get_parameter(ramp_key).as_double();
+    if (!std::isfinite(ramp) || ramp < 0.) {throw std::runtime_error("Invalid guarded acceleration");}
+    if (ramp > 0.) {
+      const auto frequency = node->get_parameter("controller_frequency").as_double();
+      if (!std::isfinite(frequency) || frequency <= 0.) {
+        throw std::runtime_error("Invalid controller frequency");
+      }
+      ramp_ = std::make_shared<GuardedAcceleration>(ramp, 1. / frequency);
+      guarded_sub_ = node->create_subscription<geometry_msgs::msg::Twist>(
+        "cmd_vel_nav", 1, [ramp = ramp_](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+          ramp->observe(*msg, GuardedAcceleration::Clock::now());
+        });
+    }
     const auto escape_parameter = name + ".footprint_escape_enabled";
     if (!node->has_parameter(escape_parameter)) {node->declare_parameter(escape_parameter, false);}
     footprint_escape_enabled_ = node->get_parameter(escape_parameter).as_bool();
@@ -53,7 +69,10 @@ public:
   {ack_->activate();holo_->activate();mode_pub_->on_activate();decision_pub_->on_activate();marker_pub_->on_activate();escape_pub_->on_activate();}
   void deactivate() override
   {escape_.reset();publishEscapeStatus();reference_.poses.clear();escape_attempted_=false;escape_replan_braking_=false;ack_->deactivate();holo_->deactivate();mode_pub_->on_deactivate();decision_pub_->on_deactivate();marker_pub_->on_deactivate();escape_pub_->on_deactivate();}
-  void cleanup() override {ack_->cleanup();holo_->cleanup();mode_pub_.reset();decision_pub_.reset();marker_pub_.reset();escape_pub_.reset();}
+  void cleanup() override {
+    guarded_sub_.reset();ramp_.reset();
+    ack_->cleanup();holo_->cleanup();mode_pub_.reset();decision_pub_.reset();marker_pub_.reset();escape_pub_.reset();
+  }
   void setPlan(const nav_msgs::msg::Path & path) override
   {
     if(path.poses.empty()) {throw std::runtime_error("Empty adaptive reference");}
@@ -115,7 +134,11 @@ public:
       auto command = escapeCommand(pose, speed, checker);
       if (command) {return *command;}
     }
-    try {return track(pose, speed, checker);}
+    try {
+      auto command = track(pose, speed, checker);
+      if (ramp_) {ramp_->limit(command.twist, GuardedAcceleration::Clock::now());}
+      return command;
+    }
     catch (const FootprintBlockage & blocked) {
       if (!footprint_escape_enabled_ || escape_attempted_ ||
         pose.header.frame_id != map_->getGlobalFrameID()) {throw;}
@@ -194,7 +217,7 @@ private:
     }
     const double now=clock_->now().seconds();
     if (reversal_target_) {
-      auto alignment = alignReversal(pose, speed, checker, decision, now);
+      auto alignment = alignReversal(pose, speed, decision, now);
       if (alignment) {return *alignment;}
     }
     if(wanted_ack && mode_==2 && now-mode_stamp_<minimum_mode_time_) {wanted_ack=false;}
@@ -256,7 +279,9 @@ private:
       loaded_mode_=mode_;loaded_end_=terminal;
     }
     geometry_msgs::msg::TwistStamped command;
-    try {command=(mode_==1?ack_:holo_)->computeVelocityCommands(pose,speed,checker);}
+    // The global goal tolerance never applies at an intermediate handoff.
+    auto * segment_checker=(mode_==1 || terminal+1==all.size())?checker:nullptr;
+    try {command=(mode_==1?ack_:holo_)->computeVelocityCommands(pose,speed,segment_checker);}
     catch (const ReversalAlignment & reversal) {
       const auto target = planar(reversal.target.pose);
       if (distance(planar(pose.pose), target) > .15) {
@@ -268,7 +293,7 @@ private:
       holo_->setPlan(approach);
       reversal_target_ = target;
       braking_for_reversal_ = true;
-      auto alignment = alignReversal(pose, speed, checker, decision, now);
+      auto alignment = alignReversal(pose, speed, decision, now);
       return alignment.value_or(stop);
     }
     catch(const AckermannTrackingError &) {
@@ -355,10 +380,12 @@ private:
     auto * grid = map_->getCostmap();
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
     const auto footprint = map_->getRobotFootprint();
-    if (!escapeTranslationFree(robot, robot, *grid, footprint)) {
+    BlockingCell cell;
+    if (!escapeTranslationFree(robot, robot, *grid, footprint, 0., &cell)) {
       RCLCPP_WARN(node_.lock()->get_logger(),
-        "Footprint escape stopped: current footprint at (%.3f, %.3f, %.3f) is occupied or outside the known grid",
-        robot.x, robot.y, robot.a);
+        "Footprint escape stopped: current footprint at (%.3f, %.3f, %.3f) is occupied or outside the known grid"
+        " in %s, check=%s cell=(%.3f, %.3f) cost=%d",
+        robot.x, robot.y, robot.a, pose.header.frame_id.c_str(), cell.part, cell.x, cell.y, cell.cost);
       fail();
     }
     const bool stopped = speed_xy <= .015 && std::abs(speed.angular.z) <= .03;
@@ -436,7 +463,7 @@ private:
 
   std::optional<geometry_msgs::msg::TwistStamped> alignReversal(
     const geometry_msgs::msg::PoseStamped & pose, const geometry_msgs::msg::Twist & speed,
-    nav2_core::GoalChecker * checker, const Decision & decision, double now)
+    const Decision & decision, double now)
   {
     geometry_msgs::msg::TwistStamped command;
     command.header = pose.header;
@@ -457,7 +484,7 @@ private:
     }
     // Reuse the footprint-checked terminal approach and committed rotation.
     // The Ackermann path handler retains its unconsumed outgoing leg.
-    command = holo_->computeVelocityCommands(pose, speed, checker);
+    command = holo_->computeVelocityCommands(pose, speed, nullptr);
     feasible_ = false;
     publish(std::abs(command.twist.angular.z) > 1e-6 ? "HOLONOMIC_ROTATE" : "HOLONOMIC_RECOVERY",
       decision, 0.0, now);
@@ -536,6 +563,8 @@ private:
   }
   pluginlib::ClassLoader<nav2_core::Controller> loader_;
   nav2_core::Controller::Ptr ack_,holo_;
+  std::shared_ptr<GuardedAcceleration> ramp_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr guarded_sub_;
   rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
   rclcpp::Clock::SharedPtr clock_;
   std::shared_ptr<tf2_ros::Buffer> tf_;

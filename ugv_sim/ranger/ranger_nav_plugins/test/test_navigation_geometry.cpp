@@ -70,6 +70,17 @@ TEST(Geometry, NewObstacleCancelsAnActiveRotation)
   for(unsigned int x=0;x<100;++x) {map.setCost(x,58,254);}
   auto stopped=h.compute({0,0,0},speed,path,projection,map,f,.1,1,false);
   ASSERT_TRUE(stopped);EXPECT_DOUBLE_EQ(stopped->angular.z,0);EXPECT_FALSE(h.active());
+  EXPECT_EQ(h.outcome(),HeadingManeuver::Outcome::blocked);
+  EXPECT_FALSE(h.persistentBlock({},.9,map,f));
+  auto moved=h,clear=h,expired=h,reset=h;
+  EXPECT_FALSE(moved.persistentBlock({.03,0,0},1.2,map,f));
+  EXPECT_FALSE(moved.persistentBlock({},1.3,map,f));
+  EXPECT_FALSE(expired.persistentBlock({},2.2,map,f));
+  reset.reset();EXPECT_FALSE(reset.persistentBlock({},1.2,map,f));
+  EXPECT_TRUE(h.persistentBlock({},1.2,map,f));
+  EXPECT_FALSE(h.persistentBlock({},1.3,map,f));
+  for(unsigned int x=0;x<100;++x) {map.setCost(x,58,0);}
+  EXPECT_FALSE(clear.persistentBlock({},1.2,map,f));
 }
 TEST(Geometry, FootprintSweepRejectsCollisionAndUnknown)
 {
@@ -125,10 +136,17 @@ TEST(Geometry, HolonomicRotationBrakesAndCommitsToReferenceHeading)
   HeadingManeuver h;std::vector<Pose2> path{{0,0,0},{0,.4,M_PI_2},{0,.8,M_PI_2}};
   auto p=project(path,{0,0,0});geometry_msgs::msg::Twist speed;speed.linear.y=.1;
   auto brake=h.compute({0,0,0},speed,path,p,m,f,0,1,false);
+  EXPECT_EQ(h.outcome(),HeadingManeuver::Outcome::braking);
   ASSERT_TRUE(brake);EXPECT_DOUBLE_EQ(brake->angular.z,0);EXPECT_DOUBLE_EQ(brake->linear.y,0);
   speed.linear.y=0;auto turn=h.compute({0,0,0},speed,path,p,m,f,.1,1,false);
   ASSERT_TRUE(turn);EXPECT_GT(turn->angular.z,0);EXPECT_DOUBLE_EQ(turn->linear.x,0);
   EXPECT_DOUBLE_EQ(turn->linear.y,0);EXPECT_TRUE(h.active());
+  EXPECT_EQ(h.outcome(),HeadingManeuver::Outcome::rotating);
+  auto expired=h;
+  expired.compute({},speed,path,p,m,f,20.,1,false);
+  EXPECT_EQ(expired.outcome(),HeadingManeuver::Outcome::timed_out);
+  h.compute({0,0,M_PI_2},speed,path,p,m,f,.2,1,false);
+  EXPECT_EQ(h.outcome(),HeadingManeuver::Outcome::completed);
 }
 TEST(Geometry, DifficultCrabMotionCanRotateBeforeNarrowPassage)
 {
@@ -169,6 +187,21 @@ TEST(Geometry, OpenCrabRouteDoesNotAddUnnecessaryRotation)
   HeadingManeuver h;std::vector<Pose2> path{{0,0,M_PI_4},{1,0,M_PI_4}};
   geometry_msgs::msg::Twist speed;
   EXPECT_FALSE(h.compute({0,0,M_PI_4},speed,path,project(path,{0,0,M_PI_4}),m,f,0,1,false));
+}
+
+TEST(Geometry, SmallForwardCorrectionWinsOverTurningTheLidarBackwards)
+{
+  nav2_costmap_2d::Costmap2D m(250,200,.02,-2,-2,0);
+  for(unsigned int x=125;x<250;++x) {
+    for(unsigned int y=0;y<200;++y) {if(y<82||y>=118) {m.setCost(x,y,254);}}
+  }
+  const Pose2 entry{0.,0.,.20};
+  const std::vector<Pose2> path{entry,{1.,0.,.20}};
+  HeadingManeuver h;
+  auto turn=h.compute(entry,{},path,project(path,entry),m,rectangle(),0.,1.,true);
+  ASSERT_TRUE(turn);
+  EXPECT_LT(turn->angular.z,0.);
+  EXPECT_NEAR(h.target(),0.,.001);
 }
 
 TEST(Geometry, MandatoryPivotContinuesDuringOptionalHeadingCooldown)
@@ -240,4 +273,47 @@ TEST(Geometry, GoalConnectorChecksIntermediateRotationNotJustEndpoints)
   const Pose2 goal{.01,.01,1.2},anchor{.01,.01,.45};
   ASSERT_TRUE(poseFree(goal,m,f));ASSERT_TRUE(poseFree(anchor,m,f));
   EXPECT_FALSE(goalConnection(goal,m,f,f,{anchor.a},.005));
+}
+
+TEST(Geometry, PursuitShortensChordAtBendsAndKeepsStraightLookahead)
+{
+  std::vector<Pose2> path{{0.,0.,0.},{.16,0.,0.},{.36,.1,0.}};
+  const auto projection=project(path,{});
+  EXPECT_NEAR(bendTarget(path,projection,INFINITY).x,.16,1e-8);
+  path.back().y=0.;
+  EXPECT_NEAR(bendTarget(path,projection,INFINITY).x,.35,1e-8);
+  EXPECT_NEAR(bendTarget(path,projection,.11).x,.11,1e-8);
+  path.back().y=.025;
+  const auto mild=bendTarget(path,projection,INFINITY);
+  EXPECT_GT(mild.x,.16);
+  EXPECT_LT(mild.x,.35);
+  path.back().y+=.001;
+  EXPECT_LT(distance(mild,bendTarget(path,projection,INFINITY)),.01);
+}
+
+TEST(Geometry, OptionalExitTurnWaitsUntilTheChassisApproachesTheBend)
+{
+  nav2_costmap_2d::Costmap2D m(300,200,.02,-2.,-2.,0);
+  // A major change still needs advance alignment before reaching the exit.
+  const std::vector<Pose2> path{{0.,0.,0.},{1.25,0.,0.},{2.,-.3,-.75},{3.,-1.23,-.75}};
+  HeadingManeuver h;
+  const Pose2 entry{},exit{1.,0.,0.};
+  EXPECT_FALSE(h.compute(entry,{},path,project(path,entry),m,rectangle(),0,1,false));
+  const auto turn=h.compute(exit,{},path,project(path,exit),m,rectangle(),2,1,false);
+  ASSERT_TRUE(turn);
+  EXPECT_LT(turn->angular.z,0.);
+}
+
+TEST(Geometry, ShallowTurnKeepsTheNearerHeadingThroughTheThroat)
+{
+  nav2_costmap_2d::Costmap2D m(300,200,.02,-2.,-2.,0);
+  const std::vector<Pose2> path{{0.,0.,0.},{.20,0.,0.},{.40,-.05,-.35},{2.,-.6,-.35}};
+  HeadingManeuver h;
+  const Pose2 entry{},exit{.40,-.05,0.};
+  EXPECT_FALSE(h.compute(entry,{},path,project(path,entry),m,rectangle(),0,1,false));
+  const Pose2 approach{.17,0.,0.};
+  EXPECT_FALSE(h.compute(approach,{},path,project(path,approach),m,rectangle(),.5,1,false));
+  auto turn=h.compute(exit,{},path,project(path,exit),m,rectangle(),1,1,false);
+  ASSERT_TRUE(turn);
+  EXPECT_LT(turn->angular.z,0.);
 }

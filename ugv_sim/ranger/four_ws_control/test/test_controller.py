@@ -23,6 +23,9 @@ def controller():
         wheelbase=.46, steering_track=.412, wheel_radius=.08, max_wheel_speed=10.0,
         max_linear_speed=.3, max_angular_speed=.5, steering_rate=1.0,
         steering_tolerance=.08, pub_pos=Publisher(), pub_vel=Publisher())
+    node.wait_started = None
+    node.events = []
+    node.get_logger = lambda: SimpleNamespace(info=node.events.append)
     node.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100000000))
     return node
 
@@ -39,6 +42,18 @@ class ControllerTest(unittest.TestCase):
                 for a, speed, measured in zip(node.targets, node.pub_vel.message.data, node.positions):
                     self.assertLess(abs(a - measured), .01)
                     self.assertAlmostEqual(.08 * speed * math.sin(measured), vy_sign * vy, places=4)
+
+    def test_alignment_reports_one_wait_and_a_measured_release(self):
+        node = controller()
+        Commander.update(node)
+        Commander.update(node)
+        self.assertEqual(len(node.events), 1)
+        self.assertIn('Steering wait', node.events[0])
+        node.positions = [math.pi/2]*4
+        Commander.update(node)
+        self.assertIn('Steering ready', node.events[-1])
+        self.assertEqual(len(node.events), 2)
+        self.assertEqual(list(node.pub_vel.message.data), [2.5]*4)
 
     def test_alignment_gate_uses_measured_branch_while_target_catches_up(self):
         node = controller()

@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include "drive_continuity.hpp"
 #include "dwb_core/trajectory_critic.hpp"
 #include "dwb_core/exceptions.hpp"
 #include "pluginlib/class_list_macros.hpp"
@@ -59,15 +60,29 @@ public:
     const auto prefix = dwb_plugin_name_ + "." + name_ + ".";
     if (!node->has_parameter(prefix + "wheelbase")) {node->declare_parameter(prefix + "wheelbase", 0.46);}
     if (!node->has_parameter(prefix + "track")) {node->declare_parameter(prefix + "track", 0.412);}
+    const auto key = prefix + "drive_change_cost";
+    if (!node->has_parameter(key)) {node->declare_parameter(key, 0.0);}
+    drive_change_cost_ = node->get_parameter(key).as_double();
+    if (!std::isfinite(drive_change_cost_) || drive_change_cost_ < 0.0) {
+      throw std::runtime_error("drive_change_cost must be nonnegative and finite");
+    }
+    const auto speed_key = prefix + "speed_change_cost";
+    if (!node->has_parameter(speed_key)) {node->declare_parameter(speed_key, 0.0);}
+    speed_change_cost_ = node->get_parameter(speed_key).as_double();
+    if (!std::isfinite(speed_change_cost_) || speed_change_cost_ < 0.0) {
+      throw std::runtime_error("speed_change_cost must be nonnegative and finite");
+    }
     wheelbase_ = node->get_parameter(prefix + "wheelbase").as_double();
     track_ = node->get_parameter(prefix + "track").as_double();
     if (!std::isfinite(wheelbase_) || !std::isfinite(track_) || wheelbase_ <= 0 || track_ <= 0) {
       throw std::runtime_error("Steering continuity requires positive finite geometry");
     }
   }
-  void reset() override {valid_ = false;}
+  void reset() override {valid_ = false; branch_ = DriveBranch::stopped;}
   void debrief(const nav_2d_msgs::msg::Twist2D & velocity) override
   {
+    branch_ = driveBranch(velocity.x, velocity.y, velocity.theta);
+    previous_speed_ = std::hypot(velocity.x, velocity.y);
     if (moving(velocity)) {previous_ = steering(velocity); valid_ = true;}
   }
   double scoreTrajectory(const dwb_msgs::msg::Trajectory2D & trajectory) override
@@ -76,9 +91,30 @@ public:
     const auto angles = steering(trajectory.velocity);
     double change = 0.0;
     for (size_t i = 0; i < 4; ++i) {change = std::max(change, std::abs(angles[i]-previous_[i]));}
+    const auto & v = trajectory.velocity;
+    const auto next = driveBranch(v.x, v.y, v.theta);
+    // No penalty for a stop, starting from rest or leaving a pivot. A switch
+    // is still possible when the old branch is blocked or loses the path.
+    const auto translating = [](DriveBranch b) {
+        return b != DriveBranch::stopped && b != DriveBranch::pivot;
+      };
+    if (translating(branch_) && translating(next) && next != branch_) {
+      change += drive_change_cost_;
+    }
+    // Soft preference inside DWB's reachable window, never a filter on the
+    // selected command. Stops, pivots and safety braking remain independent.
+    if (translating(branch_) && translating(next)) {
+      const double delta = std::hypot(v.x, v.y) - previous_speed_;
+      change += speed_change_cost_ * delta * delta;
+    }
     return change;
   }
+protected:
+  double drive_change_cost_{0.0};
+  double speed_change_cost_{0.0};
 private:
+  double previous_speed_{0.0};
+  DriveBranch branch_{DriveBranch::stopped};
   bool moving(const nav_2d_msgs::msg::Twist2D & v) const
   {return std::hypot(v.x, v.y) + std::abs(v.theta) > 1e-5;}
   std::array<double, 4> steering(const nav_2d_msgs::msg::Twist2D & v) const

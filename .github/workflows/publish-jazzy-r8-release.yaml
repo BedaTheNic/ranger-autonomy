@@ -1,0 +1,156 @@
+name: Build, test and publish Jazzy R8
+
+on:
+  push:
+    branches: [release/jazzy-r8]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ranger-jazzy-r8
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/bedathenic/ranger-autonomy:jazzy-r8
+
+jobs:
+  verify:
+    if: github.repository == 'BedaTheNic/ranger-autonomy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_id: ${{ steps.push.outputs.image_id }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Build Linux amd64 R8
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: autonomy_stack/docker/Dockerfile.jazzy
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          tags: ranger-autonomy:ci
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=verify
+      - name: Run Jazzy navigation and logging regression suites
+        run: |
+          docker run --rm --network none ranger-autonomy:ci bash /opt/autonomy/hardware/tests/unit_tests.sh
+          docker run --rm --network none ranger-autonomy:ci python3 -m unittest discover \
+            -s /opt/autonomy/hardware/tests -p test_bag_export.py
+      - name: Exercise obstruction hold, recorder and disarmed readiness
+        run: |
+          set -euo pipefail
+          kit="$PWD/release-assets/jazzy-r8"
+          mkdir -p "$RUNNER_TEMP/ranger-validation/bags"
+          docker run --rm --network none -e ROS_DOMAIN_ID=211 -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
+            ranger-autonomy:ci python3 /opt/autonomy/hardware/tests/obstruction_smoke.py adaptive --obstruction
+          docker run --rm --network none -e ROS_DOMAIN_ID=211 -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 \
+            -v "$kit:/kit:ro" ranger-autonomy:ci python3 /kit/readiness_fixture.py
+          docker run --rm --network none --cap-drop ALL --user "$(id -u):$(id -g)" \
+            -e ROS_DOMAIN_ID=211 -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 -e ROS_LOG_DIR=/tmp/ros-log \
+            -e RANGER_BAG_ROOT=/bags -e RANGER_BAG_TOPICS_PATH=/recorder/config/bag_topics.yaml \
+            -e RANGER_BAG_QOS_PATH=/recorder/config/bag_qos.yaml -e RANGER_BAG_MAX_SECONDS=45 \
+            -v "$PWD/autonomy_stack/hardware:/recorder:ro" -v "$kit:/kit:ro" \
+            -v "$RUNNER_TEMP/ranger-validation/bags:/bags" ranger-autonomy:ci python3 /kit/record_test.py
+      - name: Check measured steering and the drive gateway
+        run: |
+          sudo modprobe vcan
+          docker run --rm --network none --cap-add NET_ADMIN \
+            -e ROS_DOMAIN_ID=211 -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 -e RANGER_LOG_ENABLED=0 \
+            ranger-autonomy:ci python3 /opt/autonomy/hardware/tests/steering_feedback_smoke.py
+          python3 autonomy_stack/hardware/tests/drive_smoke.py --image ranger-autonomy:ci \
+            --output "$RUNNER_TEMP/ranger-validation/drive"
+      - name: Test blocked turns, navigation profiles and stopping behavior
+        run: |
+          test_script=autonomy_stack/hardware/tests/compose_smoke.py
+          output="$RUNNER_TEMP/ranger-validation"
+          FOOTPRINT_ESCAPE_ENABLED=true python3 "$test_script" --image ranger-autonomy:ci \
+            --profile adaptive --can-steering --output "$output/adaptive-enabled"
+          FOOTPRINT_ESCAPE_ENABLED=false python3 "$test_script" --image ranger-autonomy:ci \
+            --profile adaptive --output "$output/adaptive-disabled"
+          for profile in holonomic ackermann; do
+            FOOTPRINT_ESCAPE_ENABLED=false python3 "$test_script" --image ranger-autonomy:ci \
+              --profile "$profile" --output "$output/$profile"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ranger-r8-validation
+          path: ${{ runner.temp }}/ranger-validation
+      - name: Verify the staged deployment bundle
+        working-directory: release-assets/jazzy-r8
+        run: |
+          sha256sum --check --strict ranger-hardware-deploy.sha256
+          bash -n ranger-r8-update.sh
+          bash -n r8.sh
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested R8 image
+        id: push
+        run: |
+          set -euo pipefail
+          if docker manifest inspect "$IMAGE" > "$RUNNER_TEMP/r8-manifest" 2> "$RUNNER_TEMP/r8-inspect-error"; then
+            echo "The R8 tag already exists." >&2
+            exit 1
+          fi
+          if ! grep -Eq 'manifest unknown|no such manifest' "$RUNNER_TEMP/r8-inspect-error"; then
+            cat "$RUNNER_TEMP/r8-inspect-error" >&2
+            exit 1
+          fi
+          docker tag ranger-autonomy:ci "$IMAGE"
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/r8-push.log"
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+          digest="$(awk '/^jazzy-r8: digest: / {print $3}' "$RUNNER_TEMP/r8-push.log")"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image_id=%s\ndigest=%s\n' "$image_id" "$digest" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify public image and deployment bundle
+        working-directory: release-assets/jazzy-r8
+        env:
+          IMAGE_ID: ${{ needs.verify.outputs.image_id }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE"
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$IMAGE")" = "$IMAGE_ID linux/amd64"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" |
+            grep -Fx "ghcr.io/bedathenic/ranger-autonomy@$DIGEST"
+          sha256sum --check --strict ranger-hardware-deploy.sha256
+          printf '%s\n' "$IMAGE_ID" > ranger-image.id
+          printf '\nCI source: `%s`\nImage ID: `%s`\nRegistry digest: `%s`\n' \
+            "$GITHUB_SHA" "$IMAGE_ID" "$DIGEST" >> RELEASE-NOTES.md
+      - name: Publish Jazzy R8 release
+        working-directory: release-assets/jazzy-r8
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create jazzy-r8 ranger-hardware-deploy.tar.gz ranger-hardware-deploy.sha256 \
+            ranger-image.id ranger-r8-update.sh r8.sh readiness.py check_subscriptions.py export_run.py ROBOT-TEST.md \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'Ranger autonomy jazzy-r8' --notes-file RELEASE-NOTES.md
